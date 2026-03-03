@@ -1,0 +1,310 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// User roles within a company (tenant-scoped).
+enum UserRole {
+  ADMIN
+  COMPLIANCE_OFFICER
+  USER
+}
+
+/// Severity of a compliance issue.
+enum IssueSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+/// Lifecycle status of a compliance issue.
+enum IssueStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  SUPPRESSED
+}
+
+/// Status of a compliance scan.
+enum ComplianceScanStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+/// Types of documents that can be uploaded.
+enum DocumentType {
+  POLICY
+  PROCEDURE
+  PROCESS
+  PRIVACY
+  OTHER
+}
+
+/// Processing status of an uploaded document.
+enum DocumentStatus {
+  UPLOADED
+  PROCESSING
+  READY
+  FAILED
+}
+
+/// Sources for embeddings stored in the vector index.
+enum EmbeddingSourceType {
+  REGULATION
+  DOCUMENT
+  OTHER
+}
+
+/// Roles in chat messages for logging conversations.
+enum ChatRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+/// Subscription status for billing.
+enum SubscriptionStatus {
+  ACTIVE
+  INCOMPLETE
+  INCOMPLETE_EXPIRED
+  TRIALING
+  PAST_DUE
+  CANCELED
+  UNPAID
+}
+
+/// Core tenant entity.
+model Company {
+  id               String            @id @default(cuid())
+  name             String
+  slug             String            @unique
+
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  users            User[]
+  profile          CompanyProfile?
+  documents        Document[]
+  complianceScans  ComplianceScan[]
+  complianceIssues ComplianceIssue[]
+  chatLogs         ChatLog[]
+  subscriptions    Subscription[]
+  embeddings       Embedding[]
+}
+
+/// Application user, always scoped to a single company.
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  role         UserRole
+
+  companyId    String
+  company      Company  @relation(fields: [companyId], references: [id])
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  chatLogs     ChatLog[]
+  complianceScansTriggered ComplianceScan[] @relation("ScanTriggeredBy")
+
+  @@index([companyId])
+}
+
+/// Company profile used to personalize compliance logic.
+model CompanyProfile {
+  id                    String   @id @default(cuid())
+  companyId             String   @unique
+  company               Company  @relation(fields: [companyId], references: [id])
+
+  businessType          String
+  servicesOffered       String
+  customerGeography     String
+  dataHandlingPractices String
+  licensingStatus       String
+  additionalNotes       String?
+
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+/// Uploaded company documents (policies, procedures, etc.).
+model Document {
+  id             String          @id @default(cuid())
+  companyId      String
+  company        Company         @relation(fields: [companyId], references: [id])
+
+  title          String
+  description    String?
+  type           DocumentType
+  status         DocumentStatus  @default(UPLOADED)
+
+  storageKey     String          /// Path or key in object storage.
+  mimeType       String
+  sizeBytes      Int
+
+  extractedText  String?
+
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  complianceIssues ComplianceIssue[]
+
+  @@index([companyId])
+  @@index([companyId, type])
+}
+
+/// Regulatory knowledge base documents (usually global, not tenant-specific).
+model Regulation {
+  id             String    @id @default(cuid())
+  title          String
+  citation       String?   /// e.g. "FCA Handbook SYSC 6.1.1R"
+  jurisdiction   String    /// e.g. "UK"
+  regulator      String?   /// e.g. "FCA"
+
+  version        String?
+  effectiveFrom  DateTime?
+  effectiveTo    DateTime?
+  status         String?   /// e.g. "ACTIVE", "RETIRED"
+
+  sourceUrl      String?
+
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  complianceIssues ComplianceIssue[]
+
+  @@index([jurisdiction])
+  @@index([regulator])
+}
+
+/// Embeddings table for both regulatory and company document chunks.
+/// Uses pgvector-backed column for the vector field.
+model Embedding {
+  id          String              @id @default(cuid())
+  sourceType  EmbeddingSourceType
+  sourceId    String              /// ID of the originating entity (e.g., Regulation.id or Document.id)
+
+  companyId   String?
+  company     Company?            @relation(fields: [companyId], references: [id])
+
+  chunkId     String?             /// Stable identifier for the chunk
+  text        String
+  metadata    Json?
+
+  /// Vector representation (dimension configured at migration time with pgvector).
+  vector      Bytes
+
+  createdAt   DateTime            @default(now())
+
+  @@index([companyId])
+  @@index([sourceType, sourceId])
+}
+
+/// A single compliance scan run for a company.
+model ComplianceScan {
+  id             String                @id @default(cuid())
+  companyId      String
+  company        Company               @relation(fields: [companyId], references: [id])
+
+  triggeredById  String?
+  triggeredBy    User?                 @relation("ScanTriggeredBy", fields: [triggeredById], references: [id])
+
+  overallScore   Int                   /// 0-100 aggregate compliance score
+  summary        String?
+  status         ComplianceScanStatus  @default(PENDING)
+
+  createdAt      DateTime              @default(now())
+
+  issues         ComplianceIssue[]
+
+  @@index([companyId])
+  @@index([companyId, createdAt])
+}
+
+/// Individual compliance issues identified during scans.
+model ComplianceIssue {
+  id            String           @id @default(cuid())
+
+  companyId     String
+  company       Company          @relation(fields: [companyId], references: [id])
+
+  scanId        String
+  scan          ComplianceScan   @relation(fields: [scanId], references: [id])
+
+  title         String
+  description   String
+  severity      IssueSeverity
+  status        IssueStatus      @default(OPEN)
+
+  regulationId  String?
+  regulation    Regulation?      @relation(fields: [regulationId], references: [id])
+
+  documentId    String?
+  document      Document?        @relation(fields: [documentId], references: [id])
+
+  rationale     String?          /// Human-readable explanation for scoring
+  recommendedAction String?      /// Suggested remediation
+
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@index([companyId])
+  @@index([scanId])
+  @@index([regulationId])
+  @@index([documentId])
+  @@index([companyId, severity])
+}
+
+/// Chat logs capturing user and assistant messages for compliance conversations.
+model ChatLog {
+  id          String    @id @default(cuid())
+
+  companyId   String
+  company     Company   @relation(fields: [companyId], references: [id])
+
+  userId      String?
+  user        User?     @relation(fields: [userId], references: [id])
+
+  role        ChatRole
+  message     String
+  metadata    Json?     /// May store context IDs, retrieved chunks, etc.
+
+  createdAt   DateTime  @default(now())
+
+  @@index([companyId])
+  @@index([companyId, userId])
+}
+
+/// Stripe-based subscription for a company.
+model Subscription {
+  id                    String              @id @default(cuid())
+
+  companyId             String
+  company               Company             @relation(fields: [companyId], references: [id])
+
+  stripeCustomerId      String              @unique
+  stripeSubscriptionId  String              @unique
+
+  plan                  String              /// Plan identifier, e.g. "starter", "growth"
+  status                SubscriptionStatus
+
+  currentPeriodEnd      DateTime?
+  cancelAtPeriodEnd     Boolean             @default(false)
+  trialEndsAt           DateTime?
+
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  @@index([companyId])
+  @@index([status])
+}
+
